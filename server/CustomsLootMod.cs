@@ -26,8 +26,8 @@ namespace Fums.Customs.Server;
 //  - extra_items.json: 0.16.9 items kept at 1.x spots (Dorm room 314 marked key).
 //  - container_templates.json: the 5 new 1.x container types (locked crates, USEC
 //    corpse, rich gun safe), built on the 0.16.9 type each one replaced.
-// The 1.x dump assumes a Customs loot multiplier of 1 (0.16.9 used 2.5), so the
-// multipliers are set from config.json.
+// The 1.x dump assumes a Customs loot multiplier of 1 (0.16.9 used 2.5), so SPT's stock
+// multipliers are replaced by config.json's; another mod's are kept (LootMultipliers).
 // Every item is checked against the item database when loot is generated, so an
 // item no installed mod defines is dropped instead of breaking the raid. If
 // anything throws, SPT's own Customs loot is used.
@@ -40,7 +40,6 @@ public class CustomsLootMod(
     ISptLogger<CustomsLootMod> logger)
     : IOnLoad
 {
-    private const string Map = "bigmap";
     private const string BrokenCustomizationTpl = "673c7b00cbf4b984b5099181";
 
     private sealed class Config
@@ -114,8 +113,7 @@ public class CustomsLootMod(
         // objects built on top of SPT's (whose value, with every earlier mod's
         // transformers, is the input): SPT's own objects stay vanilla. Not transformers on
         // SPT's objects: MapVariants mirrors the backport's transformers into the stock set.
-        // SPT reads each value before the map's loot multiplier, so each value sets the
-        // multiplier its own data assumes: 1.x below, SPT's own (0.16.9: loose 2.5) on stock.
+        // The multiplier each set of loot assumes is set per raid, and as it is read (LootMultipliers).
         // The builders read the 1.x files from disk each time: the lambdas below must not
         // capture the values parsed above, or those stay in memory for the whole session.
         var stockLoose = customs.LooseLoot;
@@ -127,17 +125,16 @@ public class CustomsLootMod(
         var looseIn = PreState(stockLoose);
         var containersIn = PreState(stockContainers);
         var staticLootIn = PreState(stockStaticLoot);
-        // location.json has a key per map and no "default" one, so a missing map counts as 1
-        double stockLooseMult = locationConfig.LooseLootMultiplier.TryGetValue(Map, out var looseMult) ? looseMult : 1;
-        double stockStaticMult = locationConfig.StaticLootMultiplier.TryGetValue(Map, out var staticMult) ? staticMult : 1;
+        LootMultipliers.Start(locationConfig, locationTable, _cfg.looseLootMultiplier, _cfg.staticLootMultiplier,
+            m => logger.Debug(m), m => logger.Warning(m));
         if (stockLoose is not null)
         {
-            stockLoose.AddTransformer(ll => { locationConfig.LooseLootMultiplier[Map] = stockLooseMult; return ll; });
+            stockLoose.AddTransformer(ll => { LootMultipliers.ReadLoose(fums: false); return ll; });
             customs.LooseLoot = new LazyLoad<LooseLoot>(() =>
             {
                 var input = looseIn();
                 var built = Safe("loose loot", input, () => BuildLooseLoot(ReadDb("looseLoot.json"), input));
-                if (!ReferenceEquals(built, input)) locationConfig.LooseLootMultiplier[Map] = _cfg.looseLootMultiplier;
+                if (ReferenceEquals(built, input)) LootMultipliers.LooseFailed(); else LootMultipliers.ReadLoose(fums: true);
                 return built!;
             }, cacheValue: false);
         }
@@ -149,18 +146,16 @@ public class CustomsLootMod(
             }, cacheValue: false);
         if (stockStaticLoot is not null)
         {
-            stockStaticLoot.AddTransformer(sl => { locationConfig.StaticLootMultiplier[Map] = stockStaticMult; return sl; });
+            stockStaticLoot.AddTransformer(sl => { LootMultipliers.ReadStatic(fums: false); return sl; });
             customs.StaticLoot = new LazyLoad<Dictionary<MongoId, StaticLootDetails>>(() =>
             {
                 var input = staticLootIn();
                 var built = Safe("container loot", input, () => BuildStaticLoot(ReadDb("staticLoot.json"), input));
-                if (!ReferenceEquals(built, input)) locationConfig.StaticLootMultiplier[Map] = _cfg.staticLootMultiplier;
+                if (ReferenceEquals(built, input)) LootMultipliers.StaticFailed(); else LootMultipliers.ReadStatic(fums: true);
                 return built!;
             }, cacheValue: false);
         }
-        // With CustomsClassic beside it, a Classic raid's loot has no transformer to set the
-        // multipliers, so a Fums raid's would carry over: ClassicLootMultipliers puts SPT's back.
-        if (ClassicCoexist.Together) ClassicLootMultipliers.Track(customs.LooseLoot, stockLooseMult, stockStaticMult);
+        LootMultipliers.Track(stockLoose is null ? null : customs.LooseLoot);
         // Read SPT's raw Customs files for their keys now, at start: the parsed files are
         // freed before anything (a raid, Tushonkapedia's loot index) builds Customs' loot,
         // so that build never holds them on top of SPT's own copy and the 1.x data.
@@ -288,11 +283,7 @@ public class CustomsLootMod(
         using (_baseLock.EnterScope())
         {
             if (cache is not null) return cache;
-            // SPT's server is one file, so its assemblies have no location: SPT_Data is next to the server itself
-            var location = typeof(LocationTable).Assembly.Location;
-            var root = string.IsNullOrEmpty(location) ? AppContext.BaseDirectory : SysPath.GetDirectoryName(location) ?? AppContext.BaseDirectory;
-            var path = SysPath.Combine(root, "SPT_Data", "database", "locations", Map, file);
-            var raw = File.Exists(path) ? jsonUtil.Deserialize<T>(File.ReadAllText(path)) : null;
+            var raw = OtherModChanges.Stock<T>(jsonUtil, file);
             cache = raw is null ? null : summarise(raw);
             if (cache is null) logger.Warning($"[FumsCustoms] SPT's {file} not found: other mods' Customs loot is not carried over");
             return cache;

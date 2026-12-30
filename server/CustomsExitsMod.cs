@@ -23,6 +23,7 @@ namespace Fums.Customs.Server;
 //    (client ExitNames.cs). Quests, SPT's car/co-op extract rules and other mods
 //    keep matching, in Fums and Vanilla raids alike; no quest is rewritten;
 //  - localeFrom / newText: display text for the exits new in 1.3.
+// Another mod's change to an exit or a raid setting wins over the 1.x value (OtherModChanges).
 // Only for a client that loads the 1.3 DesignMain (the client default): config use13Exits.
 // Turn it off only if the client's ReplacedScenes leaves custom_DesignMain vanilla.
 [Injectable(TypePriority = OnLoadOrder.PostLoad + 101), UsedImplicitly]
@@ -109,15 +110,27 @@ public class CustomsExitsMod(
             return Task.CompletedTask;
         }
 
-        if (cfg.use13Exits) ApplyExits(dir, customs, copy);
+        LocationBase stock;
+        try
+        {
+            stock = OtherModChanges.Stock<LocationBase>(jsonUtil, "base.json") ?? throw new InvalidDataException("base.json not found");
+        }
+        catch (Exception e)
+        {
+            // nothing to compare with: the 1.x values are used as they are
+            logger.Warning($"[FumsCustoms] SPT's own Customs base not read, so other mods' changes to it are not kept: {e.Message}");
+            stock = copy;
+        }
+
+        if (cfg.use13Exits) ApplyExits(dir, customs, copy, stock);
         else logger.Info("[FumsCustoms] use13Exits is off: Customs keeps SPT's 0.16.9 exits");
-        if (cfg.use1xRaidSettings) ApplyRaid(dir, copy, cfg.respectBotSpawnMods);
+        if (cfg.use1xRaidSettings) ApplyRaid(dir, copy, stock, cfg.respectBotSpawnMods);
         SpawnModSync.Track(customs.Base, copy, !ReplacedSpawnTable);
         customs.Base = copy;
         return Task.CompletedTask;
     }
 
-    private void ApplyExits(string dir, Location customs, LocationBase copy)
+    private void ApplyExits(string dir, Location customs, LocationBase copy, LocationBase stock)
     {
         try
         {
@@ -130,9 +143,15 @@ public class CustomsExitsMod(
                 if (exit.Name != null && toOld.TryGetValue(exit.Name, out var old)) { exit.Name = old; renamed++; }
             foreach (var exit in data.allExtracts)
                 if (exit.Name != null && toOld.TryGetValue(exit.Name, out var old)) { exit.Name = old; renamed++; }
+            var kept = new List<string>();
+            var stockExtracts = OtherModChanges.Stock<List<AllExtractsExit>>(jsonUtil, "allExtracts.json");
+            data.exits = OtherModChanges.Merge(jsonUtil, data.exits, stock.Exits, copy.Exits, e => e.Name, kept);
+            data.secretExits = OtherModChanges.Merge(jsonUtil, data.secretExits, stock.SecretExits, copy.SecretExits, e => e.Name, kept);
+            data.allExtracts = OtherModChanges.Merge(jsonUtil, data.allExtracts, stockExtracts, customs.AllExtracts, e => e.Name, kept);
             copy.Exits = data.exits;
             copy.SecretExits = data.secretExits;
             customs.AllExtracts = data.allExtracts;
+            if (kept.Count > 0) logger.Debug($"[FumsCustoms] kept other mods' Customs exit changes: {string.Join(", ", kept)}");
 
             int locales = AddLocales(data, toOld);
             var fresh = data.exits.Select(e => e.Name).Concat(data.allExtracts.Select(e => e.Name))
@@ -148,7 +167,7 @@ public class CustomsExitsMod(
         }
     }
 
-    private void ApplyRaid(string dir, LocationBase copy, bool respectSpawnMods)
+    private void ApplyRaid(string dir, LocationBase copy, LocationBase stock, bool respectSpawnMods)
     {
         try
         {
@@ -157,6 +176,7 @@ public class CustomsExitsMod(
             var loaded = AppDomain.CurrentDomain.GetAssemblies().Select(a => a.GetName().Name ?? "").ToHashSet(StringComparer.OrdinalIgnoreCase);
             var spawnMods = BotSpawnMods.Where(loaded.Contains).ToList();
             var applied = new List<string>();
+            var kept = new List<string>();
             if (respectSpawnMods && spawnMods.Count > 0)
             {
                 logger.Debug($"[FumsCustoms] bot spawn mod(s) loaded ({string.Join(", ", spawnMods)}): Customs keeps SPT's bot count, " +
@@ -164,14 +184,42 @@ public class CustomsExitsMod(
             }
             else
             {
-                if (data.BotMax is int botMax) { applied.Add($"bot max {copy.BotMax} -> {botMax}"); copy.BotMax = botMax; }
-                if (data.BossLocationSpawn is { Count: > 0 } bosses) { copy.BossLocationSpawn = bosses; ReplacedSpawnTable = true; applied.Add($"{bosses.Count} boss/PMC spawns"); }
-                if (data.Waves is { Count: > 0 } waves) { copy.Waves = waves; ReplacedSpawnTable = true; applied.Add($"{waves.Count} waves"); }
+                var was = SpawnTable.Read(jsonUtil, stock);
+                var steps = SpawnTable.ModSteps(was, SpawnTable.Read(jsonUtil, copy));
+                bool Changed(Func<SpawnTable, object?> part) => steps.Any(s => !OtherModChanges.Same(jsonUtil, part(s.From), part(s.To)));
+                if (data.BotMax is int botMax)
+                {
+                    if (Changed(t => t.BotMax)) kept.Add($"bot max {copy.BotMax}");
+                    else { applied.Add($"bot max {copy.BotMax} -> {botMax}"); copy.BotMax = botMax; }
+                }
+                if (data.BossLocationSpawn is { Count: > 0 } bosses)
+                {
+                    foreach (var (from, to) in steps) SpawnTable.CarryBosses(jsonUtil, bosses, from, to, kept);
+                    copy.BossLocationSpawn = bosses; ReplacedSpawnTable = true; applied.Add($"{bosses.Count} boss/PMC spawns");
+                }
+                if (data.Waves is { Count: > 0 } waves)
+                {
+                    if (Changed(t => t.Waves)) kept.Add($"{copy.Waves?.Count} waves");
+                    else { copy.Waves = waves; ReplacedSpawnTable = true; applied.Add($"{waves.Count} waves"); }
+                }
             }
-            if (data.AirdropParameters is { Count: > 0 } air) { copy.AirdropParameters = air; applied.Add("airdrops"); }
-            if (data.EscapeTimeLimit is double minutes) { applied.Add($"raid time {copy.EscapeTimeLimit} -> {minutes} min"); copy.EscapeTimeLimit = minutes; }
-            if (data.EscapeTimeLimitPVE is int pve) copy.EscapeTimeLimitPVE = pve;
-            if (data.MaxItemCountInLocation is { Count: > 0 } caps) { copy.MaxItemCountInLocation = caps; applied.Add($"{caps.Count} per-raid item caps"); }
+            if (data.AirdropParameters is { Count: > 0 } air)
+            {
+                copy.AirdropParameters = OtherModChanges.MergeAirdrops(jsonUtil, air, stock.AirdropParameters ?? [], copy.AirdropParameters ?? [], kept);
+                applied.Add("airdrops");
+            }
+            if (data.EscapeTimeLimit is double minutes)
+            {
+                if (copy.EscapeTimeLimit != stock.EscapeTimeLimit) kept.Add($"raid time {copy.EscapeTimeLimit} min");
+                else { applied.Add($"raid time {copy.EscapeTimeLimit} -> {minutes} min"); copy.EscapeTimeLimit = minutes; }
+            }
+            if (data.EscapeTimeLimitPVE is int pve && copy.EscapeTimeLimitPVE == stock.EscapeTimeLimitPVE) copy.EscapeTimeLimitPVE = pve;
+            if (data.MaxItemCountInLocation is { Count: > 0 } caps)
+            {
+                copy.MaxItemCountInLocation = OtherModChanges.Merge(jsonUtil, caps, stock.MaxItemCountInLocation, copy.MaxItemCountInLocation, c => c.TemplateId, kept);
+                applied.Add($"{caps.Count} per-raid item caps");
+            }
+            if (kept.Count > 0) logger.Debug("[FumsCustoms] kept other mods' Customs raid settings: " + string.Join(", ", kept));
             logger.Debug("[FumsCustoms] 1.x Customs raid settings: " + string.Join(", ", applied));
         }
         catch (Exception e)

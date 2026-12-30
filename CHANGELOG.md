@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.8
+
+- SVM's Customs raid time, car extract timer and other extract, airdrop and boss settings are kept.
+- Lots of Loot Redux's loot multipliers are kept, on the Vanilla map too with MapVariants.
+- The same for any other mod that changes Customs' raid time, extracts, airdrops, bosses, item caps or loot multipliers. Anything no other mod changes keeps its 1.3 value.
+
 ## 1.0.7
 
 - Fixed the sniper zones making no gunshot sound, so their shots felt delayed.
